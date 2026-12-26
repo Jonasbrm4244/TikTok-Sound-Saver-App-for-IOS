@@ -52,7 +52,7 @@ struct ImportSoundSheet: View {
                                     Text("TikTok-Link importieren")
                                         .font(.headline)
                                         .foregroundColor(.white)
-                                    Text("Funktioniert mit Video-Links UND direkten Sound-Links aus deinen TikTok-Favoriten.")
+                                    Text("Funktioniert mit TikTok Video-Links UND direkten Sound-Links (/music/...).")
                                         .font(.caption)
                                         .foregroundColor(SoundifyTheme.secondaryText)
                                 }

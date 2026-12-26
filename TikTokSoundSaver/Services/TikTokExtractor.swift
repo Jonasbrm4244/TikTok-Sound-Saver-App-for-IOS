@@ -51,21 +51,6 @@ private struct TikWMAuthor: Decodable {
     let unique_id: String?
 }
 
-private struct TikWMMusicResponse: Decodable {
-    let code: Int
-    let msg: String?
-    let data: TikWMMusicDetail?
-}
-
-private struct TikWMMusicDetail: Decodable {
-    let id: String?
-    let title: String?
-    let play: String?
-    let cover: String?
-    let author: String?
-    let duration: TimeInterval?
-}
-
 @MainActor
 final class TikTokExtractor: ObservableObject {
     @Published var isProcessing = false
@@ -125,102 +110,66 @@ final class TikTokExtractor: ObservableObject {
         let isMusicURL = isNumericID || resolvedURLString.lowercased().contains("/music/")
 
         if isMusicURL {
-            return try await importFromMusicEndpoint(
-                urlOrID: resolvedURLString,
-                sourceURL: cleanURL,
-                customTitle: customTitle,
-                customArtist: customArtist,
-                store: store
-            )
-        }
+            let targetURLString = isNumericID
+                ? "https://www.tiktok.com/music/sound-\(cleanURL)"
+                : resolvedURLString
 
-        do {
-            return try await importFromVideoEndpoint(
-                cleanURL: cleanURL,
-                customTitle: customTitle,
-                customArtist: customArtist,
-                store: store
-            )
-        } catch {
-            // Fallback to music endpoint in case a shortlink pointed to a sound without /music/ in path
-            if let musicTrack = try? await importFromMusicEndpoint(
-                urlOrID: resolvedURLString,
-                sourceURL: cleanURL,
-                customTitle: customTitle,
-                customArtist: customArtist,
-                store: store
-            ) {
-                return musicTrack
+            guard let targetURL = URL(string: targetURLString) else {
+                throw ExtractorError.invalidURL
             }
-            throw error
+
+            statusMessage = "Lade TikTok-Sound-Seite..."
+            let resolver = TikTokWebResolver()
+            let resolved = try await resolver.resolveSoundPage(url: targetURL)
+
+            if let directAudio = resolved.directAudioURL, let audioURL = URL(string: directAudio) {
+                return try await saveDirectAudioTrack(
+                    audioURL: audioURL,
+                    coverURLString: resolved.coverURL,
+                    title: (customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? resolved.title ?? "TikTok Sound",
+                    artist: (customArtist?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? resolved.author ?? "TikTok Creator",
+                    sourceURL: cleanURL,
+                    store: store
+                )
+            }
+
+            if let videoURL = resolved.fallbackVideoURL {
+                statusMessage = "Extrahiere Sound aus verknüpftem Video..."
+                return try await importFromVideoEndpoint(
+                    cleanURL: videoURL,
+                    customTitle: (customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? resolved.title,
+                    customArtist: (customArtist?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? resolved.author,
+                    store: store
+                )
+            }
+
+            throw ExtractorError.apiError("Konnte keinen Sound auf dieser TikTok-Seite finden.")
         }
+
+        return try await importFromVideoEndpoint(
+            cleanURL: cleanURL,
+            customTitle: customTitle,
+            customArtist: customArtist,
+            store: store
+        )
     }
 
-    private func resolveRedirectURL(_ urlString: String) async -> String {
-        guard let url = URL(string: urlString),
-              let host = url.host?.lowercased(),
-              host.hasPrefix("vm.") || host.hasPrefix("vt.") else {
-            return urlString
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
-        if let (_, response) = try? await session.data(for: request),
-           let finalURL = response.url?.absoluteString {
-            return finalURL
-        }
-        return urlString
-    }
-
-    private func importFromMusicEndpoint(
-        urlOrID: String,
+    private func saveDirectAudioTrack(
+        audioURL: URL,
+        coverURLString: String?,
+        title: String,
+        artist: String,
         sourceURL: String,
-        customTitle: String?,
-        customArtist: String?,
         store: LibraryStore
     ) async throws -> SoundTrack {
-        guard let encoded = urlOrID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let apiURL = URL(string: "https://www.tikwm.com/api/music/info?url=\(encoded)") else {
-            throw ExtractorError.invalidURL
-        }
-
-        var request = URLRequest(url: apiURL)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
-
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw ExtractorError.networkError(error.localizedDescription)
-        }
-
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw ExtractorError.networkError("HTTP \(http.statusCode)")
-        }
-
-        let decoded: TikWMMusicResponse
-        do {
-            decoded = try JSONDecoder().decode(TikWMMusicResponse.self, from: data)
-        } catch {
-            throw ExtractorError.apiError("Unerwartete Antwort vom Sound-Server.")
-        }
-
-        guard decoded.code == 0, let musicData = decoded.data,
-              let playString = musicData.play, let playURL = URL(string: playString) else {
-            throw ExtractorError.apiError(decoded.msg ?? "TikTok-Sound nicht gefunden.")
-        }
-
-        let resolvedTitle = (customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? musicData.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "TikTok Sound"
-
-        let resolvedArtist = (customArtist?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? musicData.author?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "TikTok Creator"
-
         let trackID = UUID()
-        statusMessage = "Speichere TikTok-Sound..."
-        let (tempAudioURL, _) = try await session.download(from: playURL)
+        statusMessage = "Speichere Sound..."
+
+        var request = URLRequest(url: audioURL)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+        request.setValue("https://www.tiktok.com/", forHTTPHeaderField: "Referer")
+
+        let (tempAudioURL, _) = try await session.download(for: request)
         let fileName = "\(trackID.uuidString).mp3"
         let destination = store.audioDirectory.appendingPathComponent(fileName)
         if FileManager.default.fileExists(atPath: destination.path) {
@@ -229,7 +178,7 @@ final class TikTokExtractor: ObservableObject {
         try FileManager.default.moveItem(at: tempAudioURL, to: destination)
 
         var savedArtworkFileName: String?
-        if let coverString = musicData.cover, let coverURL = URL(string: coverString) {
+        if let coverURLString, let coverURL = URL(string: coverURLString) {
             statusMessage = "Lade Cover..."
             if let (artData, _) = try? await session.data(from: coverURL),
                UIImage(data: artData) != nil {
@@ -240,13 +189,11 @@ final class TikTokExtractor: ObservableObject {
             }
         }
 
-        let measuredDuration = await loadDuration(for: destination)
-        let duration = measuredDuration > 0 ? measuredDuration : (musicData.duration ?? 0)
-
+        let duration = await loadDuration(for: destination)
         let track = SoundTrack(
             id: trackID,
-            title: resolvedTitle,
-            artist: resolvedArtist,
+            title: title,
+            artist: artist,
             audioFileName: fileName,
             artworkFileName: savedArtworkFileName,
             sourceURL: sourceURL,
@@ -254,6 +201,22 @@ final class TikTokExtractor: ObservableObject {
         )
         store.addTrack(track)
         return track
+    }
+
+    private func resolveRedirectURL(_ urlString: String) async -> String {
+        guard let url = URL(string: urlString),
+              let host = url.host?.lowercased(),
+              host.hasPrefix("vm.") || host.hasPrefix("vt.") else {
+            return urlString
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        if let (_, response) = try? await session.data(for: request),
+           let finalURL = response.url?.absoluteString {
+            return finalURL
+        }
+        return urlString
     }
 
     private func importFromVideoEndpoint(
